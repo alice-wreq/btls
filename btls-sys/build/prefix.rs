@@ -78,7 +78,8 @@ pub fn prefix_symbols(config: &Config) {
         .filter_map(|l| l.split_whitespace().nth(2))
         .filter_map(|l| l.strip_prefix(mangle))
         .filter(|l| !l.starts_with("_"))
-        .map(|l| format!("{mangle}{l} {mangle}{PREFIX}_{l}"))
+        // bindgen passes an overridden link name to the linker as written, with no underscore added
+        .map(|l| format!("{mangle}{l} {PREFIX}_{l}"))
         .collect();
     redefine_syms.sort();
     redefine_syms.dedup();
