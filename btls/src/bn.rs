@@ -622,6 +622,33 @@ impl BigNumRef {
         }
     }
 
+    /// Places the result of `a^p mod m` in `self`, using a constant-time
+    /// Montgomery exponentiation algorithm suitable for secret exponents.
+    ///
+    /// Requires an odd positive modulus `m` and `0 <= a < m`. BoringSSL
+    /// treats `a`, `p`, and `m` as secret and uses the magnitude of `p`
+    /// (`|p|`). The stored width of `p` and the bit length of `m` are not
+    /// hidden.
+    #[corresponds(BN_mod_exp_mont_consttime)]
+    pub fn mod_exp_mont_consttime(
+        &mut self,
+        a: &BigNumRef,
+        p: &BigNumRef,
+        m: &BigNumRef,
+        ctx: &mut BigNumContextRef,
+    ) -> Result<(), ErrorStack> {
+        unsafe {
+            cvt(ffi::BN_mod_exp_mont_consttime(
+                self.as_ptr(),
+                a.as_ptr(),
+                p.as_ptr(),
+                m.as_ptr(),
+                ctx.as_ptr(),
+                ptr::null(),
+            ))
+        }
+    }
+
     /// Places the inverse of `a` modulo `n` in `self`.
     #[corresponds(BN_mod_inverse)]
     pub fn mod_inverse(
@@ -1176,5 +1203,190 @@ mod tests {
         let mut ctx = BigNumContext::new().unwrap();
         assert!(p.is_prime(100, &mut ctx).unwrap());
         assert!(p.is_prime_fasttest(100, &mut ctx, true).unwrap());
+    }
+
+    fn odd_modulus(bits: i32) -> BigNum {
+        let mut modulus = BigNum::new().unwrap();
+        modulus.set_bit(bits - 1).unwrap();
+        modulus.set_bit(0).unwrap();
+        modulus
+    }
+
+    fn assert_mod_exp_mont_consttime_matches(a: &BigNum, p: &BigNum, m: &BigNum) {
+        let mut ctx = BigNumContext::new().unwrap();
+        let mut variable_time = BigNum::new().unwrap();
+        let mut constant_time = BigNum::new().unwrap();
+        variable_time.mod_exp(a, p, m, &mut ctx).unwrap();
+        constant_time
+            .mod_exp_mont_consttime(a, p, m, &mut ctx)
+            .unwrap();
+        assert_eq!(variable_time, constant_time);
+    }
+
+    #[test]
+    fn test_mod_exp_mont_consttime_matches_mod_exp() {
+        let zero = BigNum::from_u32(0).unwrap();
+        let one = BigNum::from_u32(1).unwrap();
+        let three = BigNum::from_u32(3).unwrap();
+        let five = BigNum::from_u32(5).unwrap();
+        let thirteen = BigNum::from_u32(13).unwrap();
+
+        assert_mod_exp_mont_consttime_matches(&five, &three, &thirteen);
+        let mut ctx = BigNumContext::new().unwrap();
+        let mut result = BigNum::new().unwrap();
+        result
+            .mod_exp_mont_consttime(&five, &three, &thirteen, &mut ctx)
+            .unwrap();
+        assert_eq!(result, BigNum::from_u32(8).unwrap());
+
+        assert_mod_exp_mont_consttime_matches(&zero, &zero, &thirteen);
+        assert_mod_exp_mont_consttime_matches(&zero, &one, &thirteen);
+        assert_mod_exp_mont_consttime_matches(&one, &zero, &thirteen);
+        assert_mod_exp_mont_consttime_matches(&one, &five, &thirteen);
+        assert_mod_exp_mont_consttime_matches(&five, &zero, &thirteen);
+
+        for bits in [256, 1024] {
+            let modulus = odd_modulus(bits);
+            let mut exponent = BigNum::new().unwrap();
+            exponent.set_bit(bits - 2).unwrap();
+            exponent.set_bit(5).unwrap();
+            assert_mod_exp_mont_consttime_matches(&zero, &zero, &modulus);
+            assert_mod_exp_mont_consttime_matches(&zero, &exponent, &modulus);
+            assert_mod_exp_mont_consttime_matches(&one, &zero, &modulus);
+            assert_mod_exp_mont_consttime_matches(&one, &exponent, &modulus);
+            assert_mod_exp_mont_consttime_matches(&five, &zero, &modulus);
+            assert_mod_exp_mont_consttime_matches(&five, &one, &modulus);
+            assert_mod_exp_mont_consttime_matches(&five, &exponent, &modulus);
+        }
+    }
+
+    #[test]
+    fn test_mod_exp_mont_consttime_dh_symmetry() {
+        let modulus = odd_modulus(256);
+        let generator = BigNum::from_u32(2).unwrap();
+        let private_a = BigNum::from_u32(0x1357_9bdf).unwrap();
+        let private_b = BigNum::from_u32(0x2468_ace0).unwrap();
+        let mut ctx = BigNumContext::new().unwrap();
+
+        let mut public_a = BigNum::new().unwrap();
+        let mut public_b = BigNum::new().unwrap();
+        public_a
+            .mod_exp_mont_consttime(&generator, &private_a, &modulus, &mut ctx)
+            .unwrap();
+        public_b
+            .mod_exp_mont_consttime(&generator, &private_b, &modulus, &mut ctx)
+            .unwrap();
+
+        let mut shared_ab = BigNum::new().unwrap();
+        let mut shared_ba = BigNum::new().unwrap();
+        shared_ab
+            .mod_exp_mont_consttime(&public_b, &private_a, &modulus, &mut ctx)
+            .unwrap();
+        shared_ba
+            .mod_exp_mont_consttime(&public_a, &private_b, &modulus, &mut ctx)
+            .unwrap();
+        assert_eq!(shared_ab, shared_ba);
+
+        let mut via_mod_exp = BigNum::new().unwrap();
+        via_mod_exp
+            .mod_exp(&public_b, &private_a, &modulus, &mut ctx)
+            .unwrap();
+        assert_eq!(shared_ab, via_mod_exp);
+    }
+
+    #[test]
+    fn test_mod_exp_mont_consttime_mod_one() {
+        let zero = BigNum::from_u32(0).unwrap();
+        let one = BigNum::from_u32(1).unwrap();
+        let exponent = BigNum::from_u32(5).unwrap();
+        let mut ctx = BigNumContext::new().unwrap();
+        let mut result = BigNum::new().unwrap();
+
+        result
+            .mod_exp_mont_consttime(&zero, &zero, &one, &mut ctx)
+            .unwrap();
+        assert_eq!(result, zero);
+        result
+            .mod_exp_mont_consttime(&zero, &exponent, &one, &mut ctx)
+            .unwrap();
+        assert_eq!(result, zero);
+    }
+
+    #[test]
+    fn test_mod_exp_mont_consttime_negative_exponent_matches_magnitude() {
+        let base = BigNum::from_u32(5).unwrap();
+        let modulus = odd_modulus(256);
+        let mut exponent = BigNum::new().unwrap();
+        exponent.set_bit(80).unwrap();
+        exponent.set_bit(3).unwrap();
+        let negative = -&exponent;
+
+        let mut ctx = BigNumContext::new().unwrap();
+        let mut positive_result = BigNum::new().unwrap();
+        let mut negative_result = BigNum::new().unwrap();
+        positive_result
+            .mod_exp_mont_consttime(&base, &exponent, &modulus, &mut ctx)
+            .unwrap();
+        negative_result
+            .mod_exp_mont_consttime(&base, &negative, &modulus, &mut ctx)
+            .unwrap();
+        assert_eq!(positive_result, negative_result);
+
+        let mut variable_time = BigNum::new().unwrap();
+        variable_time
+            .mod_exp(&base, &exponent, &modulus, &mut ctx)
+            .unwrap();
+        assert_eq!(positive_result, variable_time);
+    }
+
+    #[test]
+    fn test_mod_exp_mont_consttime_rejects_invalid_inputs() {
+        let mut ctx = BigNumContext::new().unwrap();
+        let mut result = BigNum::new().unwrap();
+        let one = BigNum::from_u32(1).unwrap();
+        let zero = BigNum::from_u32(0).unwrap();
+        let even = BigNum::from_u32(10).unwrap();
+        let odd = BigNum::from_u32(11).unwrap();
+        let above = BigNum::from_u32(12).unwrap();
+        let mut negative_odd = BigNum::from_u32(11).unwrap();
+        negative_odd.set_negative(true);
+        let negative_base = -&one;
+
+        assert!(result
+            .mod_exp_mont_consttime(&one, &one, &zero, &mut ctx)
+            .is_err());
+        assert!(result
+            .mod_exp_mont_consttime(&one, &one, &even, &mut ctx)
+            .is_err());
+        assert!(result
+            .mod_exp_mont_consttime(&one, &one, &negative_odd, &mut ctx)
+            .is_err());
+        assert!(result
+            .mod_exp_mont_consttime(&odd, &one, &odd, &mut ctx)
+            .is_err());
+        assert!(result
+            .mod_exp_mont_consttime(&above, &one, &odd, &mut ctx)
+            .is_err());
+        assert!(result
+            .mod_exp_mont_consttime(&negative_base, &one, &odd, &mut ctx)
+            .is_err());
+    }
+
+    #[test]
+    fn test_mod_exp_mont_consttime_oversized_modulus() {
+        // BN_MONTGOMERY_MAX_WORDS is 8192 / BN_BITS2, so an odd modulus of
+        // 8192 bits is accepted and 8193 bits is rejected.
+        let one = BigNum::from_u32(1).unwrap();
+        let max_modulus = odd_modulus(8192);
+        assert_eq!(max_modulus.num_bits(), 8192);
+        assert_mod_exp_mont_consttime_matches(&one, &one, &max_modulus);
+
+        let oversized = odd_modulus(8193);
+        assert_eq!(oversized.num_bits(), 8193);
+        let mut ctx = BigNumContext::new().unwrap();
+        let mut result = BigNum::new().unwrap();
+        assert!(result
+            .mod_exp_mont_consttime(&one, &one, &oversized, &mut ctx)
+            .is_err());
     }
 }
